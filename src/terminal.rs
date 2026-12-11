@@ -876,6 +876,14 @@ impl TerminalView {
     /// gets each file copied there first (`hc put`), and its path there.
     fn dropped(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
         if !self.address.contains('/') {
+            if let Some(cfg) = drag_paths::DropStageConfig::for_terminal(&self.address) {
+                if let Some((name, bytes)) = read_temporary_screenshot(&paths) {
+                    self.stage_local_bytes(cfg, name, bytes, cx);
+                    return;
+                }
+                self.stage_local_paths(cfg, paths, cx);
+                return;
+            }
             let paths = stage_temporary_screenshot(&paths).unwrap_or(paths);
             if crate::wsl::active().is_none() {
                 return self.paste_paths(paths.iter().map(|p| p.to_string_lossy().into_owned()));
@@ -894,6 +902,82 @@ impl TerminalView {
             return;
         }
         self.put_there(paths, false, cx);
+    }
+
+    fn stage_local_paths(&self, cfg: drag_paths::DropStageConfig, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+        if let Err(body) = drag_paths::validate_upload(&paths) {
+            return drag_paths::unavailable(body);
+        }
+        static STAGES: AtomicU64 = AtomicU64::new(0);
+        let send = STAGES.fetch_add(1, Ordering::Relaxed).wrapping_add(1u64 << 63);
+        let label = if paths.len() == 1 { "Sending file…" } else { "Sending files…" };
+        let done = Rc::new(Cell::new(false));
+        let shown = done.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            if !shown.get() {
+                let _ = this.update(cx, |this, cx| {
+                    this.sending.push((send, label));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            let (staged, refused) = cx
+                .background_executor()
+                .spawn(async move { drag_paths::stage_paths(&cfg, &paths, drag_paths::MAX_STAGE_BYTES) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                done.set(true);
+                this.sending.retain(|(s, _)| *s != send);
+                cx.notify();
+                if !staged.is_empty() {
+                    this.paste_paths(staged);
+                }
+                if let Some((title, body)) = refusal_notice(&refused) {
+                    cx.emit(TerminalEvent::Notice { title, body });
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn stage_local_bytes(&self, cfg: drag_paths::DropStageConfig, name: String, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let display = name.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { drag_paths::stage_bytes(&cfg, &name, &bytes, drag_paths::MAX_STAGE_BYTES) })
+                .await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(path) => this.paste_paths(vec![path]),
+                Err(why) => {
+                    if let Some((title, body)) = refusal_notice(&[(display, why)]) {
+                        cx.emit(TerminalEvent::Notice { title, body });
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn stage_local_clipboard_image(&self, cfg: drag_paths::DropStageConfig, ext: &'static str, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { drag_paths::stage_clipboard_image(&cfg, ext, &bytes, drag_paths::MAX_STAGE_BYTES) })
+                .await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(path) => this.paste_paths(vec![path]),
+                Err(why) => {
+                    if let Some((title, body)) = refusal_notice(&[("the pasted image".to_owned(), why)]) {
+                        cx.emit(TerminalEvent::Notice { title, body });
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     /// Copies files to this terminal's machine (`hc put`) and pastes their
@@ -1000,7 +1084,14 @@ impl TerminalView {
     /// program reads the clipboard itself: nothing to do.
     fn send_image(&self, cx: &mut Context<Self>) -> bool {
         if !self.address.contains('/') {
-            return false;
+            let Some(cfg) = drag_paths::DropStageConfig::for_terminal(&self.address) else {
+                return false;
+            };
+            let Some((ext, bytes)) = cx.read_from_clipboard().and_then(|item| clipboard_image_bytes(&item)) else {
+                return false;
+            };
+            self.stage_local_clipboard_image(cfg, ext, bytes, cx);
+            return true;
         }
         let Some(path) = cx.read_from_clipboard().and_then(|item| image_file(&item)) else { return false };
         self.put_there(vec![path], true, cx);
@@ -1744,7 +1835,7 @@ fn is_image_bytes(bytes: &[u8]) -> bool {
 /// daemon, not of this app, so they cannot open it, and the file is gone
 /// within seconds. This app can read it now, so it copies the bytes into the
 /// temp directory and the pane gets a path that stays readable.
-fn stage_temporary_screenshot(paths: &[PathBuf]) -> Option<Vec<PathBuf>> {
+fn read_temporary_screenshot(paths: &[PathBuf]) -> Option<(String, Vec<u8>)> {
     let [path] = paths else {
         return None;
     };
@@ -1755,10 +1846,15 @@ fn stage_temporary_screenshot(paths: &[PathBuf]) -> Option<Vec<PathBuf>> {
     if !is_image_bytes(&bytes) {
         return None;
     }
+    let name = path.file_name()?.to_str()?.to_owned();
+    Some((name, bytes))
+}
+
+fn stage_temporary_screenshot(paths: &[PathBuf]) -> Option<Vec<PathBuf>> {
+    let (name, bytes) = read_temporary_screenshot(paths)?;
     let directory = std::env::temp_dir().join("herdr-drops");
     std::fs::create_dir_all(&directory).ok()?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis();
-    let name = path.file_name()?.to_str()?;
     let staged = directory.join(format!("{stamp}-{name}"));
     std::fs::write(&staged, &bytes).ok()?;
     Some(vec![staged])
@@ -1799,19 +1895,27 @@ fn refusal_notice(refused: &[(String, String)]) -> Option<(String, String)> {
     }
 }
 
-fn image_file(item: &ClipboardItem) -> Option<std::path::PathBuf> {
-    let image = item.entries().iter().find_map(|e| match e {
-        ClipboardEntry::Image(i) => Some(i),
-        _ => None,
-    })?;
-    let (format, bytes) = paste_image_bytes(image.format, &image.bytes)?;
-    let ext = match format {
+fn image_ext(format: ImageFormat) -> &'static str {
+    match format {
         ImageFormat::Jpeg => "jpg",
         ImageFormat::Gif => "gif",
         ImageFormat::Webp => "webp",
         ImageFormat::Svg => "svg",
         _ => "png",
-    };
+    }
+}
+
+fn clipboard_image_bytes(item: &ClipboardItem) -> Option<(&'static str, Vec<u8>)> {
+    let image = item.entries().iter().find_map(|e| match e {
+        ClipboardEntry::Image(i) => Some(i),
+        _ => None,
+    })?;
+    let (format, bytes) = paste_image_bytes(image.format, &image.bytes)?;
+    Some((image_ext(format), bytes.into_owned()))
+}
+
+fn image_file(item: &ClipboardItem) -> Option<std::path::PathBuf> {
+    let (ext, bytes) = clipboard_image_bytes(item)?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
     let path = std::env::temp_dir().join(format!("herdr-paste-{stamp}.{ext}"));
     std::fs::write(&path, bytes).ok()?;

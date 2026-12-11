@@ -872,6 +872,18 @@ pub fn terminal_address(word: &str, source: &str) -> Option<String> {
     })
 }
 
+pub fn terminal_label(address: &str, key: &str) -> Option<String> {
+    SNAPSHOT.with(|s| {
+        let s = s.borrow();
+        let live = s.terminals.as_array()?;
+        live.iter()
+            .find(|t| t["address"].as_str() == Some(address))
+            .and_then(|t| t["labels"][key].as_str())
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+    })
+}
+
 pub fn publish_floats(v: Value) -> bool {
     publish("floats", |s| (std::mem::replace(&mut s.floats, v.clone()), v))
 }
@@ -1098,7 +1110,6 @@ fn exec_output(bytes: &[u8], wsl_list: bool) -> String {
 }
 
 pub(crate) fn run_blocking(command: &str, args: &[String], cwd: Option<String>, limit: Duration) -> Result<(i32, String, String), String> {
-    use std::io::Read;
     let wsl_host = cfg!(windows) && (command.eq_ignore_ascii_case("wsl.exe") || command.eq_ignore_ascii_case("wsl"));
     // The core may have no `hc` link beside it (a Windows zip has only herdr-core.exe).
     let program = if command == "hc" { crate::core_bin::path() } else { PathBuf::from(command) };
@@ -1116,13 +1127,184 @@ pub(crate) fn run_blocking(command: &str, args: &[String], cwd: Option<String>, 
     // Only distro listings use wsl.exe's legacy UTF-16 output. Guest programs
     // return their own bytes, including legitimate UTF-8 NULs and CRLFs.
     let wsl_list = wsl_host && args.first().is_some_and(|a| a == "--list" || a == "-l");
-    let mut child = cmd
+    let child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("cannot run {command}: {e}"))?;
-    // Bounded: a chatty command can't fill memory; the rest is drained and dropped.
+    collect_child(child, command, limit, wsl_list)
+}
+
+#[cfg(unix)]
+fn set_nonblocking(fd: std::os::fd::RawFd) -> std::io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn drain_nonblocking<R: std::io::Read>(reader: &mut R, buf: &mut Vec<u8>, tmp: &mut [u8]) -> bool {
+    let cap = EXEC_OUTPUT as usize;
+    for _ in 0..16 {
+        match reader.read(tmp) {
+            Ok(0) => return false,
+            Ok(n) => {
+                if buf.len() < cap {
+                    let take = (cap - buf.len()).min(n);
+                    buf.extend_from_slice(&tmp[..take]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return true,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+#[cfg(unix)]
+fn collect_child(mut child: std::process::Child, command: &str, limit: Duration, wsl_list: bool) -> Result<(i32, String, String), String> {
+    use std::os::fd::AsRawFd;
+
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let kill_and_reap = |child: &mut std::process::Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    if let Some(s) = stdout.as_ref()
+        && let Err(e) = set_nonblocking(s.as_raw_fd())
+    {
+        kill_and_reap(&mut child);
+        return Err(e.to_string());
+    }
+    if let Some(s) = stderr.as_ref()
+        && let Err(e) = set_nonblocking(s.as_raw_fd())
+    {
+        kill_and_reap(&mut child);
+        return Err(e.to_string());
+    }
+
+    let deadline = std::time::Instant::now().checked_add(limit);
+    let timeout_error = || format!("{command} took longer than {} s and was stopped", limit.as_secs_f64());
+    let mut out_buf = Vec::new();
+    let mut err_buf = Vec::new();
+    let mut tmp = [0u8; 16384];
+
+    while stdout.is_some() || stderr.is_some() {
+        let timeout_ms = match deadline {
+            Some(dl) => {
+                let rem = dl.saturating_duration_since(std::time::Instant::now());
+                if rem.is_zero() {
+                    kill_and_reap(&mut child);
+                    return Err(timeout_error());
+                }
+                rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int
+            }
+            None => -1,
+        };
+
+        let mut fds = [
+            libc::pollfd {
+                fd: stdout.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: stderr.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+        if ready < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            kill_and_reap(&mut child);
+            return Err(err.to_string());
+        }
+        if ready == 0 {
+            if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+                kill_and_reap(&mut child);
+                return Err(timeout_error());
+            }
+            continue;
+        }
+
+        let close_out = match stdout.as_mut() {
+            Some(s) => {
+                let rev = fds[0].revents;
+                if rev & libc::POLLNVAL != 0 {
+                    true
+                } else if rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                    !drain_nonblocking(s, &mut out_buf, &mut tmp)
+                } else {
+                    false
+                }
+            }
+            None => false,
+        };
+        if close_out {
+            stdout = None;
+        }
+
+        let close_err = match stderr.as_mut() {
+            Some(s) => {
+                let rev = fds[1].revents;
+                if rev & libc::POLLNVAL != 0 {
+                    true
+                } else if rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                    !drain_nonblocking(s, &mut err_buf, &mut tmp)
+                } else {
+                    false
+                }
+            }
+            None => false,
+        };
+        if close_err {
+            stderr = None;
+        }
+    }
+
+    let mut backoff = Duration::from_millis(1);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => {
+                if let Some(dl) = deadline {
+                    let rem = dl.saturating_duration_since(std::time::Instant::now());
+                    if rem.is_zero() {
+                        kill_and_reap(&mut child);
+                        return Err(timeout_error());
+                    }
+                    std::thread::sleep(backoff.min(rem));
+                } else {
+                    std::thread::sleep(backoff);
+                }
+                backoff = (backoff * 2).min(Duration::from_millis(10));
+            }
+            Err(e) => {
+                kill_and_reap(&mut child);
+                return Err(e.to_string());
+            }
+        }
+    };
+
+    Ok((status.code().unwrap_or(-1), exec_output(&out_buf, wsl_list), exec_output(&err_buf, wsl_list)))
+}
+
+#[cfg(not(unix))]
+fn collect_child(mut child: std::process::Child, command: &str, limit: Duration, wsl_list: bool) -> Result<(i32, String, String), String> {
+    use std::io::Read;
     let drain = move |r: Box<dyn Read + Send>| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
@@ -1325,7 +1507,67 @@ fn read_remote_with(
     Ok(Some(String::from_utf8_lossy(&out).into_owned()))
 }
 
-fn exec_future(command: String, args: Vec<String>, cwd: Option<String>, on: Option<String>, limit: Duration) -> impl std::future::Future<Output = Result<HostValue, HostError>> + Send {
+const EXEC_POOL_MAX_WORKERS: usize = 8;
+
+type ExecJob = Box<dyn FnOnce() + Send>;
+
+struct ExecPool {
+    tx: async_channel::Sender<ExecJob>,
+    workers: usize,
+}
+
+impl ExecPool {
+    fn new(workers: usize) -> Self {
+        let workers = workers.max(1);
+        let (tx, rx) = async_channel::unbounded::<ExecJob>();
+        let mut spawned = 0;
+        for i in 0..workers {
+            let rx = rx.clone();
+            if std::thread::Builder::new()
+                .name(format!("herdr-exec-{i}"))
+                .spawn(move || {
+                    while let Ok(job) = rx.recv_blocking() {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    }
+                })
+                .is_ok()
+            {
+                spawned += 1;
+            }
+        }
+        Self { tx, workers: spawned }
+    }
+
+    fn submit(&self, job: ExecJob) {
+        if self.workers == 0 {
+            job();
+            return;
+        }
+        if let Err(async_channel::TrySendError::Closed(job) | async_channel::TrySendError::Full(job)) = self.tx.try_send(job) {
+            job();
+        }
+    }
+}
+
+fn exec_pool() -> &'static ExecPool {
+    static POOL: OnceLock<ExecPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let workers = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(4)
+            .clamp(1, EXEC_POOL_MAX_WORKERS);
+        ExecPool::new(workers)
+    })
+}
+
+fn exec_future_with_dispatch(
+    command: String,
+    args: Vec<String>,
+    cwd: Option<String>,
+    on: Option<String>,
+    limit: Duration,
+    pooled: bool,
+) -> impl std::future::Future<Output = Result<HostValue, HostError>> + Send {
     let (tx, rx) = async_channel::bounded(1);
     let run = move || {
         let r = match on {
@@ -1334,16 +1576,19 @@ fn exec_future(command: String, args: Vec<String>, cwd: Option<String>, on: Opti
         };
         let _ = tx.send_blocking(r);
     };
-    #[cfg(not(test))]
-    std::thread::spawn(run);
-    // GPUI tests cannot be woken from a foreign thread. Queue the real result
-    // before polling the receiver, without changing production dispatch.
-    #[cfg(test)]
-    run();
+    if pooled {
+        exec_pool().submit(Box::new(run));
+    } else {
+        run();
+    }
     async move {
         let (code, stdout, stderr) = rx.recv().await.map_err(|_| HostError::new("the command was lost"))?.map_err(HostError::new)?;
         Ok(HostObject::new().field("code", code as f64).field("stdout", stdout).field("stderr", stderr).into())
     }
+}
+
+fn exec_future(command: String, args: Vec<String>, cwd: Option<String>, on: Option<String>, limit: Duration) -> impl std::future::Future<Output = Result<HostValue, HostError>> + Send {
+    exec_future_with_dispatch(command, args, cwd, on, limit, cfg!(not(test)))
 }
 
 fn settings_frame_declarations() -> String {
@@ -2128,6 +2373,144 @@ mod tests {
         assert!(error.to_string().contains("0.03 s"), "{error}");
     }
 
+    #[cfg(unix)]
+    fn test_block_on<F: std::future::Future>(future: F) -> F::Output {
+        struct ThreadWaker(std::thread::Thread);
+        impl std::task::Wake for ThreadWaker {
+            fn wake(self: std::sync::Arc<Self>) {
+                self.0.unpark();
+            }
+            fn wake_by_ref(self: &std::sync::Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        let waker = std::task::Waker::from(std::sync::Arc::new(ThreadWaker(std::thread::current())));
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut future = std::pin::pin!(future);
+        loop {
+            match future.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(v) => return v,
+                std::task::Poll::Pending => std::thread::park(),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_drains_large_concurrent_stdout_and_stderr_within_cap() {
+        let script = "(dd if=/dev/zero bs=65536 count=144 2>/dev/null) & p=$!; dd if=/dev/zero bs=65536 count=144 >&2 2>/dev/null; wait $p";
+        let (code, stdout, stderr) = run_blocking("sh", &["-c".into(), script.into()], None, Duration::from_secs(10)).unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(stdout.len(), EXEC_OUTPUT as usize);
+        assert_eq!(stderr.len(), EXEC_OUTPUT as usize);
+
+        let (code, stdout, stderr) = run_blocking(
+            "sh",
+            &["-c".into(), "printf 'alpha-out'; printf 'beta-err' >&2".into()],
+            None,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!((code, stdout.as_str(), stderr.as_str()), (0, "alpha-out", "beta-err"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_timeout_kills_process_and_allows_timely_completion() {
+        let pid_file = std::env::temp_dir().join(format!("herdr-exec-timeout-pid-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&pid_file);
+        let script = format!("echo $$ > \"{}\"; exec sleep 30", pid_file.display());
+        let start = std::time::Instant::now();
+        let error = run_blocking("sh", &["-c".into(), script], None, Duration::from_millis(120)).unwrap_err();
+        assert!(error.contains("0.12 s"), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let pid: libc::pid_t = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        let _ = std::fs::remove_file(&pid_file);
+
+        let start = std::time::Instant::now();
+        let error = run_blocking(
+            "sh",
+            &["-c".into(), "exec dd if=/dev/zero bs=65536 2>/dev/null".into()],
+            None,
+            Duration::from_millis(60),
+        )
+        .unwrap_err();
+        assert!(error.contains("0.06 s"), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        let start = std::time::Instant::now();
+        let error = run_blocking(
+            "sh",
+            &["-c".into(), "exec >/dev/null 2>&1; exec sleep 5".into()],
+            None,
+            Duration::from_millis(60),
+        )
+        .unwrap_err();
+        assert!(error.contains("0.06 s"), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        let (code, stdout, stderr) = run_blocking(
+            "sh",
+            &["-c".into(), "sleep 0.02; printf ok; printf warn >&2".into()],
+            None,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!((code, stdout.as_str(), stderr.as_str()), (0, "ok", "warn"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_future_pooled_runs_32_concurrent_commands_with_bounded_workers() {
+        let mut futures = Vec::with_capacity(32);
+        for i in 0..32 {
+            futures.push((
+                i,
+                exec_future_with_dispatch(
+                    "sh".into(),
+                    vec!["-c".into(), format!("printf 'out-{i}'; printf 'err-{i}' >&2")],
+                    None,
+                    None,
+                    Duration::from_secs(10),
+                    true,
+                ),
+            ));
+        }
+        for (i, fut) in futures {
+            let value = test_block_on(fut).unwrap();
+            assert!(matches!(value.get("code"), Some(HostValue::Number(0.0))));
+            assert!(matches!(value.get("stdout"), Some(HostValue::Str(s)) if s == &format!("out-{i}")));
+            assert!(matches!(value.get("stderr"), Some(HostValue::Str(s)) if s == &format!("err-{i}")));
+        }
+
+        let pool = exec_pool();
+        assert!((1..=EXEC_POOL_MAX_WORKERS).contains(&pool.workers));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peak = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (done_tx, done_rx) = async_channel::bounded(32);
+        for _ in 0..32 {
+            let seen = std::sync::Arc::clone(&seen);
+            let active = std::sync::Arc::clone(&active);
+            let peak = std::sync::Arc::clone(&peak);
+            let done_tx = done_tx.clone();
+            pool.submit(Box::new(move || {
+                let now = active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                peak.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+                seen.lock().unwrap().insert(std::thread::current().id());
+                std::thread::sleep(Duration::from_millis(5));
+                active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = done_tx.send_blocking(());
+            }));
+        }
+        for _ in 0..32 {
+            done_rx.recv_blocking().unwrap();
+        }
+        assert!(seen.lock().unwrap().len() <= pool.workers);
+        assert!(peak.load(std::sync::atomic::Ordering::SeqCst) <= pool.workers);
+    }
+
     #[test]
     fn live_reads_ignore_unread_inputs_and_keep_pending_changes() {
         let mut revisions = HashMap::new();
@@ -2164,6 +2547,21 @@ mod tests {
             });
             publish_selection("t1", Value::Null);
             SNAPSHOT.with_borrow(|s| assert_eq!(s.terminals[0]["selection"], Value::Null));
+        }).join().unwrap();
+    }
+
+    #[test]
+    fn terminal_label_reads_matching_non_empty_string_labels() {
+        std::thread::spawn(|| {
+            publish_terminals(json!([
+                {"address":"t1", "labels":{"herdr.drop_dir":"/tmp/drops", "empty":""}},
+                {"address":"t2", "labels":{"herdr.drop_dir":123}}
+            ]));
+            assert_eq!(terminal_label("t1", "herdr.drop_dir").as_deref(), Some("/tmp/drops"));
+            assert_eq!(terminal_label("t1", "empty"), None);
+            assert_eq!(terminal_label("t1", "missing"), None);
+            assert_eq!(terminal_label("t2", "herdr.drop_dir"), None);
+            assert_eq!(terminal_label("t9", "herdr.drop_dir"), None);
         }).join().unwrap();
     }
 
